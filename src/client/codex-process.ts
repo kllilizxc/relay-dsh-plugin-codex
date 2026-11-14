@@ -108,6 +108,13 @@ export interface CodexProcessState {
   readonly presentations: Readonly<Record<number, CodexPresentation>>
 }
 
+/** Reuse the tool result, or the exact provider item mapping in older histories. */
+export function codexActivityImages(segment: CodexProcessSegment, segments: readonly CodexProcessSegment[]) {
+  return segment.activity?.images?.length ? segment.activity.images : segments.flatMap(candidate =>
+    segment.itemId !== undefined && candidate.kind === 'image' && candidate.itemId === segment.itemId && candidate.attachment
+      ? [candidate.attachment] : [])
+}
+
 declare module '@deepseek-ai/dsh-client-ui-conversation/client' {
   interface ConversationTurnDataMap {
     'relay-codex-process': CodexProcessState
@@ -403,7 +410,10 @@ function foldCodexProcess(state: CodexProcessState, event: CompatibleSessionEven
         next = { ...next, orphanResultSeq: next.orphanResultSeq ?? event.seq }
       }
       const isError = result.isError === true || event.data.error !== undefined
-      if (payload) return upsertActivity(next, event.data.step, event.seq, { ...payload, phase: 'completed' }, {
+      const images = result.content.flatMap(part => part.type === 'image' ? [part.attachment] : [])
+      if (payload) return upsertActivity(next, event.data.step, event.seq, { ...payload, phase: 'completed',
+        activity: { ...payload.activity, images },
+      }, {
         callId, isError, messageId: event.data.message.id,
       })
       if (!previous?.activity) return unsupportedTool(next, event.seq)
@@ -458,7 +468,31 @@ export function replayCodexProcess(events: readonly CompatibleSessionEventLike[]
   return state
 }
 
-export function projectCodexProcess(context: ConversationNodeContext<CodexProcessState>): CodexProcessState | undefined {
+/** Optional host-owned disclosure policy. Raw events and reducer state are never rewritten. */
+export type AssistantTextProjection = (sessionId: string | undefined, turn: number, text: string) => string
+
+function projectAssistantSegments(state: CodexProcessState, sessionId: string | undefined, project: AssistantTextProjection): CodexProcessState {
+  const raw = state.segments.filter(segment => segment.kind === 'text').map(segment => segment.text ?? '').join('')
+  const text = project(sessionId, state.turn, raw)
+  if (text === raw) return state
+  let prefix = '', visibleEnd = 0
+  const segments = state.segments.map(segment => {
+    if (segment.kind !== 'text') return segment
+    prefix += segment.text ?? ''
+    const projectedPrefix = project(sessionId, state.turn, prefix)
+    // Map the host's cumulative disclosure back to the original text blocks.
+    // A withheld tag prefix can begin in one provider item and end in another.
+    let end = 0
+    while (end < projectedPrefix.length && end < text.length && projectedPrefix[end] === text[end]) end++
+    end = Math.max(visibleEnd, end)
+    const next = text.slice(visibleEnd, end)
+    visibleEnd = end
+    return next === segment.text ? segment : { ...segment, text: next }
+  })
+  return segments.every((segment, index) => segment === state.segments[index]) ? state : { ...state, segments }
+}
+
+export function projectCodexProcess(context: ConversationNodeContext<CodexProcessState>, projectAssistantText?: AssistantTextProjection): CodexProcessState | undefined {
   let state = context.state ?? replayCodexProcess(context.matches.map(match => match.event))
   if (!state) return undefined
   const location = context.start?.location ?? context.matches.find(match => match.location.kind === 'turn' || match.location.kind === 'step')?.location
@@ -469,8 +503,13 @@ export function projectCodexProcess(context: ConversationNodeContext<CodexProces
   // Evaluate before filtering: unproven visible steps are still native rows and
   // cannot be crossed by a turn-wide node anchored at the first Codex segment.
   state = withTakeoverSafety(state)
-  const segments = state.segments.filter(segment => state.ownedSteps.includes(segment.step))
-  return segments.length === state.segments.length ? state : { ...state, segments }
+  const ownedSteps = state.ownedSteps
+  const segments = state.segments.filter(segment => ownedSteps.includes(segment.step))
+  if (segments.length !== state.segments.length) state = { ...state, segments }
+  // The maintained host assembler supplies its immutable owning session. Do
+  // not substitute the currently selected session for older/cached contexts.
+  const sessionId = (context as ConversationNodeContext<CodexProcessState> & { readonly sessionId?: string }).sessionId
+  return projectAssistantText ? projectAssistantSegments(state, sessionId, projectAssistantText) : state
 }
 
 /**
@@ -486,7 +525,7 @@ export function codexProcessAnswerSegments(state: CodexProcessState): readonly C
   return last ? [last] : []
 }
 
-export const codexProcessDefinition: ConversationNodeDefinition<CodexProcessState> = {
+export const createCodexProcessDefinition = (projectAssistantText?: AssistantTextProjection): ConversationNodeDefinition<CodexProcessState> => ({
   kind: 'relay-codex-process',
   target: 'chat',
   match: currentEvent => {
@@ -518,11 +557,11 @@ export const codexProcessDefinition: ConversationNodeDefinition<CodexProcessStat
   },
   buildLocationData: (context, scope) => {
     if (scope !== 'turn') return null
-    const state = projectCodexProcess(context)
+    const state = projectCodexProcess(context, projectAssistantText)
     return state?.owned ? { kind: 'turn', turn: state.turn, key: 'relay-codex-process', value: state } : null
   },
   buildViewNode: (context): ChatConversationViewNode | null => {
-    const state = projectCodexProcess(context)
+    const state = projectCodexProcess(context, projectAssistantText)
     if (!state || !canTakeOverCodexProcess(state)) {
       const previous = context.current.get('chat') as ChatConversationViewNode | null | undefined
       return previous ? { ...previous, visibility: 'hidden', data: state ?? previous.data } : null
@@ -534,4 +573,6 @@ export const codexProcessDefinition: ConversationNodeDefinition<CodexProcessStat
       visibility: 'visible', data: state,
     }
   },
-}
+})
+
+export const codexProcessDefinition = createCodexProcessDefinition()

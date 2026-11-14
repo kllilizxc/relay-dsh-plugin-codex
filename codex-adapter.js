@@ -1,15 +1,19 @@
+import { turnUsage } from "./token-usage.mjs";
 import { sessionEvents, toolCallId as ToolCallId } from "./dsh-compat.mjs";
 import { homedir } from "node:os";
 import { basename, resolve } from "node:path";
+import { createHash } from "node:crypto";
 
 import { createMessage, createToolResultMessage, LlmAdapter, LlmError, projectFilesToText } from "@deepseek-ai/dsh-llm";
 import { CODEX_ACTIVITY_TOOL } from "./codex-activity-wire.mjs";
 
-import { importCodexGeneratedImage, importCodexViewedImage, importCodexMcpImage } from "./codex-image.js";
+import { importCodexGeneratedImage, importCodexViewedImage, importCodexMcpImage, importCodexDynamicToolImage } from "./codex-image.js";
 import { materializeCodexAttachment } from "./codex-image-input.js";
 import { CODEX_APP_DYNAMIC_TOOLS, codexDshToolSurface } from "./codex-tools.js";
 import { rebindRequiredStatus } from "./connection-status.mjs";
 import { CODEX_EXECUTION_GUIDANCE } from "./execution-guidance.mjs";
+import { appendAsyncQuestion, isAsyncMessage, isAsyncQuestion, supportsAsyncQuestions } from "./codex-questions.mjs";
+import { nativeToolsRestricted, threadInstructions } from "./native-tool-policy.mjs";
 
 export const CODEX_PRESET = "relay-codex";
 export const CODEX_PROVIDER = "relay-codex";
@@ -51,6 +55,7 @@ export class CodexDshAdapter extends LlmAdapter {
     this.agents = new Map();
     this.dshToolNames = new Map();
     this.appliedDynamicToolSignatures = new Map();
+    this.trustedPolicies = new Map();
     this.rebindStates = new Map();
     this.bindingEpochs = new Map();
     this.subagentBindings = new Map();
@@ -62,6 +67,9 @@ export class CodexDshAdapter extends LlmAdapter {
     this.detachedEphemeralSessions = new Set();
     for (const [sessionId, record] of linkStore?.entries() ?? []) {
       if (record.threadId) this.links.set(sessionId, record.threadId);
+      if (typeof record.trustedPolicy?.threadId === "string" && record.trustedPolicy.threadId === record.threadId && /^[a-f0-9]{64}$/.test(record.trustedPolicy.hash ?? "")) {
+        this.trustedPolicies.set(sessionId, structuredClone(record.trustedPolicy));
+      }
       this.settings.set(sessionId, record.config);
       this.bindingModes.set(sessionId, record.bindingMode === "imported" ? "imported" : "native");
       if (record.bindingMode === "imported" && IMPORT_STATES.includes(record.importState)) {
@@ -216,7 +224,8 @@ export class CodexDshAdapter extends LlmAdapter {
     return structuredClone(next);
   }
 
-  async ensureThread(sessionId, dynamicTools = this.dynamicTools, inheritedProvenance = null) {
+  async ensureThread(sessionId, dynamicTools = this.dynamicTools, inheritedProvenance = null, nativeToolAllowlist, systemInstructions) {
+    nativeToolsRestricted(nativeToolAllowlist);
     const key = String(sessionId);
     const blockedFork = this.settings.get(key)?.ephemeralForkSource;
     if (blockedFork) {
@@ -230,15 +239,51 @@ export class CodexDshAdapter extends LlmAdapter {
       throw rebindRequiredError(blocked);
     }
     const operation = (!this.links.has(key) && inheritedProvenance?.threadId
-      ? this.forkInheritedThread(key, dynamicTools, inheritedProvenance)
-      : this.createOrResumeThread(key, dynamicTools)).finally(() => {
+      ? this.forkInheritedThread(key, dynamicTools, inheritedProvenance, nativeToolAllowlist, systemInstructions)
+      : this.createOrResumeThread(key, dynamicTools, nativeToolAllowlist, systemInstructions)).finally(() => {
       this.pendingThreads.delete(key);
     });
     this.pendingThreads.set(key, operation);
     return operation;
   }
 
-  async forkInheritedThread(sessionId, dynamicTools, provenance) {
+  threadSettings(sessionId, dynamicTools, nativeToolAllowlist, systemInstructions) {
+    const settings = { ...this.configuration(sessionId), dynamicTools, nativeToolAllowlist };
+    const base = Object.hasOwn(settings, "developerInstructions") ? settings.developerInstructions : this.executionGuidance;
+    if (Object.hasOwn(settings, "developerInstructions") || systemInstructions !== undefined || base) {
+      settings.developerInstructions = [base, systemInstructions]
+        .filter(text => typeof text === "string" && text.trim()).join("\n\n") || null;
+    }
+    return settings;
+  }
+
+  policyFor(settings) {
+    const restricted = nativeToolsRestricted(settings.nativeToolAllowlist);
+    if (!Object.hasOwn(settings, "developerInstructions")) return null;
+    const effective = threadInstructions(settings.developerInstructions, restricted, settings.nativeToolAllowlist);
+    const text = "Current host-provided instructions supersede earlier host-provided instructions. User and project instructions remain in effect subject to this host policy.\n\n"
+      + (effective || "No additional host-provided instructions apply.");
+    return { text, hash: createHash("sha256").update(text).digest("hex") };
+  }
+
+  async ensureTrustedPolicy(sessionId, threadId, settings, initiallyApplied = false) {
+    const policy = this.policyFor(settings);
+    if (!policy) { if (initiallyApplied) this.persistLink(sessionId); return; }
+    const { text, hash } = policy;
+    const previous = this.trustedPolicies.get(sessionId);
+    if (previous?.threadId === threadId && previous.hash === hash) return;
+    if (!initiallyApplied) await this.runtime.applyTrustedPolicy(threadId, text);
+    // A lost acknowledgement can repeat identical developer text; injection is
+    // content-idempotent, not a task write or an exactly-once provider operation.
+    this.trustedPolicies.set(sessionId, { threadId, hash });
+    try { this.persistLink(sessionId); }
+    catch (error) {
+      if (previous) this.trustedPolicies.set(sessionId, previous); else this.trustedPolicies.delete(sessionId);
+      throw error;
+    }
+  }
+
+  async forkInheritedThread(sessionId, dynamicTools, provenance, nativeToolAllowlist, systemInstructions) {
     const sourceSessionId = this.dshSessionForThread(provenance.threadId);
     if (!provenance.turnId
       || !sourceSessionId
@@ -263,9 +308,7 @@ export class CodexDshAdapter extends LlmAdapter {
         "This temporary DSH Session cannot inherit another Codex thread's history.");
     }
     await this.ready;
-    const settings = { ...this.configuration(sessionId), dynamicTools };
-    const signature = JSON.stringify(dynamicTools);
-    const sourceSignature = this.appliedDynamicToolSignatures.get(sourceSessionId);
+    const settings = this.threadSettings(sessionId, dynamicTools, nativeToolAllowlist, systemInstructions);
     let forked;
     try {
       forked = await this.runtime.forkSession(provenance.threadId, {
@@ -292,6 +335,8 @@ export class CodexDshAdapter extends LlmAdapter {
     this.bumpBindingEpoch(sessionId);
     this.persistLink(sessionId);
 
+    const signature = JSON.stringify({ dynamicTools, nativeToolAllowlist, developerInstructions: settings.developerInstructions });
+    const sourceSignature = this.appliedDynamicToolSignatures.get(sourceSessionId);
     if (sourceSignature !== signature) {
       try {
         await this.runtime.resumeSession(forked.id, settings);
@@ -300,6 +345,8 @@ export class CodexDshAdapter extends LlmAdapter {
       }
     }
     this.appliedDynamicToolSignatures.set(sessionId, signature);
+    // The selected fork point can predate a policy appended to its parent.
+    await this.ensureTrustedPolicy(sessionId, forked.id, settings);
     return forked.id;
   }
 
@@ -310,10 +357,10 @@ export class CodexDshAdapter extends LlmAdapter {
     return rebindRequiredError(status, cause);
   }
 
-  async createOrResumeThread(sessionId, dynamicTools) {
+  async createOrResumeThread(sessionId, dynamicTools, nativeToolAllowlist, systemInstructions) {
     await this.ready;
-    const settings = { ...this.configuration(sessionId), dynamicTools };
-    const signature = JSON.stringify(dynamicTools);
+    const settings = this.threadSettings(sessionId, dynamicTools, nativeToolAllowlist, systemInstructions);
+    const signature = JSON.stringify({ dynamicTools, nativeToolAllowlist, developerInstructions: settings.developerInstructions });
     const linked = this.links.get(sessionId);
     if (settings.ephemeral && this.detachedEphemeralSessions.has(sessionId)) {
       throw bindingPolicyError(sessionId, linked, "CODEX_EPHEMERAL_CONTEXT_LOST",
@@ -335,22 +382,23 @@ export class CodexDshAdapter extends LlmAdapter {
         await this.runtime.resumeSession(linked, settings);
         this.appliedDynamicToolSignatures.set(sessionId, signature);
       }
+      await this.ensureTrustedPolicy(sessionId, linked, settings);
       return linked;
     }
     if (linked) {
       try {
         await this.runtime.resumeSession(linked, settings);
-        this.appliedDynamicToolSignatures.set(sessionId, signature);
-        return linked;
       } catch (error) {
         throw persistedResumeError(sessionId, linked, error, this);
       }
+      this.appliedDynamicToolSignatures.set(sessionId, signature);
+      await this.ensureTrustedPolicy(sessionId, linked, settings);
+      return linked;
     }
     let created;
     try {
       created = await this.runtime.createSession({
         ...settings,
-        ...(this.executionGuidance ? { developerInstructions: settings.developerInstructions ?? this.executionGuidance } : {}),
       });
     } catch (error) {
       if (settings.ephemeral && error?.code === "CODEX_EPHEMERAL_UNSUPPORTED") {
@@ -367,7 +415,7 @@ export class CodexDshAdapter extends LlmAdapter {
     this.links.set(sessionId, created.id);
     this.bumpBindingEpoch(sessionId);
     this.appliedDynamicToolSignatures.set(sessionId, signature);
-    this.persistLink(sessionId);
+    await this.ensureTrustedPolicy(sessionId, created.id, settings, true);
     return created.id;
   }
 
@@ -380,6 +428,8 @@ export class CodexDshAdapter extends LlmAdapter {
       ...(this.dshOwnedTurnIds.has(sessionId)
         ? { dshTurnIds: [...this.dshOwnedTurnIds.get(sessionId)].sort() }
         : {}),
+      ...(this.trustedPolicies.get(sessionId)?.threadId === this.links.get(sessionId)
+        ? { trustedPolicy: this.trustedPolicies.get(sessionId) } : {}),
     });
   }
 
@@ -435,6 +485,7 @@ export class CodexDshAdapter extends LlmAdapter {
       bindingMode: "imported",
       importState: "committed",
       ...(ownedTurnIds ? { dshTurnIds: [...ownedTurnIds].sort() } : {}),
+      ...(this.trustedPolicies.get(oldKey)?.threadId === threadId ? { trustedPolicy: this.trustedPolicies.get(oldKey) } : {}),
     };
     this.linkStore?.replace(oldKey, newKey, replacementRecord);
 
@@ -444,6 +495,8 @@ export class CodexDshAdapter extends LlmAdapter {
     this.importStates.delete(oldKey);
     this.dshOwnedTurnIds.delete(oldKey);
     this.appliedDynamicToolSignatures.delete(oldKey);
+    const trustedPolicy = this.trustedPolicies.get(oldKey);
+    this.trustedPolicies.delete(oldKey);
 
     this.links.set(newKey, threadId);
     this.rebindStates.delete(newKey);
@@ -453,6 +506,7 @@ export class CodexDshAdapter extends LlmAdapter {
     this.bindingModes.set(newKey, "imported");
     this.importStates.set(newKey, "committed");
     if (ownedTurnIds) this.dshOwnedTurnIds.set(newKey, new Set(ownedTurnIds));
+    if (trustedPolicy?.threadId === threadId) this.trustedPolicies.set(newKey, trustedPolicy);
     return this.bindingForSession(newKey);
   }
 
@@ -668,6 +722,7 @@ export class CodexDshAdapter extends LlmAdapter {
   }
 
   async *stream(options) {
+    const restricted = nativeToolsRestricted(options.nativeToolAllowlist);
     if (options.purpose) {
       yield* this.streamAuxiliary(options);
       return;
@@ -708,11 +763,13 @@ export class CodexDshAdapter extends LlmAdapter {
       } });
     }
     const dshTools = this.executionMode === "native" ? [] : options.tools ?? [];
-    const dshToolSurface = codexDshToolSurface(dshTools, this.dynamicTools);
+    const dshToolSurface = codexDshToolSurface(dshTools, restricted ? [] : this.dynamicTools);
     const threadId = await this.ensureThread(
       sessionId,
       dshToolSurface.dynamicTools,
       inheritedCodexProvenance(options.messages),
+      options.nativeToolAllowlist,
+      trustedSystemInstructions(options),
     );
     if (this.configuration(sessionId).ephemeral
       && (this.agents.get(sessionId) !== agent || this.detachedEphemeralSessions.has(sessionId))) {
@@ -735,6 +792,9 @@ export class CodexDshAdapter extends LlmAdapter {
 
     let turnId = null;
     const state = createStreamState();
+    const usage = turnUsage();
+    state.asyncQuestionsEnabled = supportsAsyncQuestions(options.tools);
+    state.bindingEpoch = this.bindingEpochs.get(sessionId) ?? 0;
     const step = events.findLast(event => event.type === "step/start");
     const turn = events.findLast(event => event.type === "turn/start");
     state.location = { turn: turn?.data.turn ?? 1, step: step?.data.step ?? 1 };
@@ -742,6 +802,8 @@ export class CodexDshAdapter extends LlmAdapter {
       const started = await this.runtime.sendMessage(threadId, {
         ...input,
         ...config,
+        nativeToolAllowlist: options.nativeToolAllowlist,
+        developerInstructions: trustedSystemInstructions(options),
         reasoningSummary: "auto",
       });
       turnId = started.id;
@@ -749,24 +811,37 @@ export class CodexDshAdapter extends LlmAdapter {
       let completedTurn = null;
       while (!completedTurn) {
         const message = await queue.next();
+        options.signal?.throwIfAborted();
         const params = message.params ?? {};
         if (params.turnId && params.turnId !== turnId) continue;
+        if (message.method === "thread/tokenUsage/updated") { if (params.turnId === turnId) usage.observe(params.tokenUsage); continue; }
         if (message.method === "turn/completed") {
           if (params.turn?.id !== turnId) continue;
           for (const item of params.turn.items ?? []) {
-            for (const chunk of await this.completeItem(agent, threadId, turnId, item, state)) yield chunk;
+            options.signal?.throwIfAborted();
+            for (const chunk of await this.completeItem(agent, threadId, turnId, item, state)) {
+              options.signal?.throwIfAborted();
+              yield chunk;
+            }
           }
           completedTurn = params.turn;
           break;
         }
-        for (const chunk of await this.projectActivity(agent, threadId, turnId, message, state)) yield chunk;
+        for (const chunk of await this.projectActivity(agent, threadId, turnId, message, state)) {
+          options.signal?.throwIfAborted();
+          yield chunk;
+        }
       }
 
+      options.signal?.throwIfAborted();
       for (const block of state.blocks.values()) {
+        options.signal?.throwIfAborted();
         if (block.closed) continue;
         block.closed = true;
         yield { type: "block-end", index: block.index, block: { type: block.type, text: block.text } };
       }
+      options.signal?.throwIfAborted();
+      if (usage.result()) yield { type: "usage", usage: usage.result() };
       if (completedTurn.status === "failed") {
         yield {
           type: "finish",
@@ -885,11 +960,13 @@ export class CodexDshAdapter extends LlmAdapter {
       });
       turnId = started.id;
       const state = createStreamState();
+      const usage = turnUsage();
       let completedTurn = null;
       while (!completedTurn) {
         const message = await queue.next();
         const params = message.params ?? {};
         if (params.turnId && params.turnId !== turnId) continue;
+        if (message.method === "thread/tokenUsage/updated") { if (params.turnId === turnId) usage.observe(params.tokenUsage); continue; }
         if (message.method === "turn/completed") {
           if (params.turn?.id !== turnId) continue;
           for (const item of params.turn.items ?? []) {
@@ -905,6 +982,7 @@ export class CodexDshAdapter extends LlmAdapter {
         block.closed = true;
         yield { type: "block-end", index: block.index, block: { type: block.type, text: block.text } };
       }
+      if (usage.result()) yield { type: "usage", usage: usage.result() };
       if (completedTurn.status === "failed") {
         yield {
           type: "finish",
@@ -938,6 +1016,7 @@ export class CodexDshAdapter extends LlmAdapter {
       return textDelta(state, params.itemId, "reasoning", params.delta ?? "");
     }
     if (message.method === "item/agentMessage/delta") {
+      if (state.asyncMessageItems.has(params.itemId)) return [];
       return textDelta(state, params.itemId, "text", params.delta ?? "");
     }
     if (message.method === "item/codeModeShell/outputDelta") {
@@ -953,6 +1032,7 @@ export class CodexDshAdapter extends LlmAdapter {
       return [];
     }
     if (message.method === "item/started") {
+      if (state.asyncQuestionsEnabled && isAsyncMessage(params.item)) state.asyncMessageItems.add(params.item.id);
       if (params.item?.type === "agentMessage" && params.item.phase) {
         state.textPhases.set(params.item.id, params.item.phase);
       }
@@ -975,6 +1055,11 @@ export class CodexDshAdapter extends LlmAdapter {
       return completeTextItem(state, item.id, "reasoning", reasoningText(item));
     }
     if (item.type === "agentMessage") {
+      if (state.asyncQuestionsEnabled && isAsyncQuestion(item)) {
+        appendAsyncQuestion(agent, threadId, turnId, item, state.location);
+        const streamed = state.blocks.get(item.id);
+        return streamed ? completeTextItem(state, item.id, "text", streamed.text) : [];
+      }
       if (item.phase) state.textPhases.set(item.id, item.phase);
       return completeTextItem(state, item.id, "text", item.text ?? "");
     }
@@ -984,24 +1069,28 @@ export class CodexDshAdapter extends LlmAdapter {
       this.appendActivity(agent, threadId, turnId, withCommandOutput(state, key, item), "completed", state);
       return [];
     }
-    if (isCodexActivityItem(item)) this.appendActivity(agent, threadId, turnId, item, "completed", state);
-    if (item.type === "mcpToolCall" && item.status === "completed") {
-      const content = Array.isArray(item.result?.content) ? item.result.content : [];
+    const viewedImage = item.type === "imageGeneration" || item.type === "imageView";
+    if (isCodexActivityItem(item) && !viewedImage) this.appendActivity(agent, threadId, turnId, item, "completed", state);
+    if ((item.type === "mcpToolCall" || item.type === "dynamicToolCall") && item.status === "completed"
+      && (item.type !== "dynamicToolCall" || item.success === true)) {
+      const dynamic = item.type === "dynamicToolCall";
+      const rawContent = dynamic ? item.contentItems : item.result?.content;
+      const content = Array.isArray(rawContent) ? rawContent : [];
       const images = content.map((entry, contentIndex) => ({ entry, contentIndex }))
-        .filter(({ entry }) => entry?.type === "image");
+        .filter(({ entry }) => entry?.type === (dynamic ? "inputImage" : "image"));
       if (!this.attachments || images.length === 0) return [];
       const chunks = [];
       for (const { entry, contentIndex } of images) {
         const index = state.nextIndex++;
         try {
-          const attachment = await importCodexMcpImage(entry, item.id, contentIndex, this.attachments);
+          const attachment = await (dynamic ? importCodexDynamicToolImage : importCodexMcpImage)(entry, item.id, contentIndex, this.attachments);
           chunks.push(
             { type: "block-start", index, blockType: "image" },
             { type: "block-end", index, block: { type: "image", attachment } },
           );
         } catch (error) {
           const reason = imagePreviewFailureReason(error);
-          this.logger.warn?.("Codex MCP image preview unavailable", {
+          this.logger.warn?.(dynamic ? "Codex tool image preview unavailable" : "Codex MCP image preview unavailable", {
             threadId,
             turnId,
             itemId: item.id,
@@ -1011,14 +1100,23 @@ export class CodexDshAdapter extends LlmAdapter {
           });
           chunks.push(
             { type: "block-start", index, blockType: "text" },
-            { type: "block-end", index, block: { type: "text", text: `MCP image preview unavailable: ${item.server}/${item.tool}.` } },
+            { type: "block-end", index, block: { type: "text", text: dynamic
+              ? `Tool image preview unavailable: ${item.tool}.`
+              : `MCP image preview unavailable: ${item.server}/${item.tool}.` } },
           );
         }
       }
       return chunks;
     }
     if (item.type === "imageGeneration" || item.type === "imageView") {
-      if (!this.attachments) return [];
+      if (!this.attachments) {
+        this.appendActivity(agent, threadId, turnId, item, "completed", state);
+        return [];
+      }
+      const ownsImage = () => this.agents.get(String(agent.id)) === agent
+        && this.links.get(String(agent.id)) === threadId
+        && (this.bindingEpochs.get(String(agent.id)) ?? 0) === state.bindingEpoch;
+      if (!ownsImage()) return [];
       const roots = [
         resolve(agent.session.header.cwd ?? process.cwd()),
         resolve(homedir(), ".codex", "generated_images"),
@@ -1028,12 +1126,16 @@ export class CodexDshAdapter extends LlmAdapter {
         const attachment = item.type === "imageGeneration"
           ? await importCodexGeneratedImage(item, roots, this.attachments)
           : await importCodexViewedImage(item.path, this.attachments);
+        if (!ownsImage()) return [];
+        this.appendActivity(agent, threadId, turnId, item, "completed", state, [attachment]);
         return [
           { type: "block-start", index, blockType: "image" },
           { type: "block-end", index, block: { type: "image", attachment } },
         ];
       } catch (error) {
+        if (!ownsImage()) return [];
         const label = basename(item.path ?? item.savedPath ?? `codex-${item.id}`);
+        this.appendActivity(agent, threadId, turnId, { ...item, output: `Image preview unavailable: ${label}.` }, "completed", state);
         const reason = imagePreviewFailureReason(error);
         this.logger.warn?.("Codex image preview unavailable", {
           threadId,
@@ -1051,7 +1153,7 @@ export class CodexDshAdapter extends LlmAdapter {
     return [];
   }
 
-  appendActivity(agent, threadId, turnId, item, phase, state) {
+  appendActivity(agent, threadId, turnId, item, phase, state, images = []) {
     const id = activityItemId(item);
     if (!id) return;
     const previous = state.activityItems.get(id) ?? {};
@@ -1083,7 +1185,7 @@ export class CodexDshAdapter extends LlmAdapter {
         ...state.location,
         message: createToolResultMessage({
           callId,
-          content: [{ type: "text", text: payload.activity.output ?? payload.activity.title }],
+          content: [{ type: "text", text: payload.activity.output ?? payload.activity.title }, ...images.map(attachment => ({ type: "image", attachment }))],
           isError: payload.activity.status === "error",
         }),
         meta: { codexActivity: payload },
@@ -1260,9 +1362,9 @@ class ActivityQueue {
   }
 
   next() {
+    if (this.signal?.aborted) return Promise.reject(this.signal.reason ?? new Error("aborted"));
     if (this.values.length) return Promise.resolve(this.values.shift());
     if (this.closed) return Promise.reject(new Error("Codex activity stream closed"));
-    if (this.signal?.aborted) return Promise.reject(this.signal.reason ?? new Error("aborted"));
     return new Promise((resolve, reject) => {
       const waiter = { resolve, reject };
       this.waiters.push(waiter);
@@ -1296,6 +1398,9 @@ function createStreamState() {
     nextIndex: 0,
     blocks: new Map(),
     textPhases: new Map(),
+    asyncQuestionsEnabled: false,
+    bindingEpoch: 0,
+    asyncMessageItems: new Set(),
     completed: new Set(),
     commandKeys: new Map(),
     commandSources: new Map(),
@@ -1537,7 +1642,7 @@ async function latestUserInput(messages, attachments, signal) {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (message?.role !== "user") continue;
-    if (message.source?.kind !== "user" && !isRelayActivation(message.source)) continue;
+    if (message.source?.kind !== "user" && message.source?.kind !== "user-question-reply" && !isRelayActivation(message.source)) continue;
     // Relay's stream hook bypasses DSH's final file projection. Codex runs on
     // the host, so its selected input uses the attachment store's host paths.
     const content = projectFilesToText([message], ref => attachments?.fileHostPath?.(ref))[0].content ?? [];
@@ -1553,6 +1658,17 @@ async function latestUserInput(messages, attachments, signal) {
     if (text.trim() || localImages.length > 0) return { text, localImages };
   }
   return null;
+}
+
+function trustedSystemInstructions(options) {
+  // DSH loop requests carry their assembled prompt as a system-role message;
+  // one-shot callers use options.system. Runtime snapshots and note content
+  // remain user-role reference material and must never gain this authority.
+  return [
+    options.system,
+    ...options.messages.filter(message => message.role === "system").slice(-1).map(message =>
+      (message.content ?? []).filter(block => block.type === "text").map(block => block.text).join("\n")),
+  ].filter(text => typeof text === "string" && text.trim()).join("\n\n") || undefined;
 }
 
 async function localImage(block, attachments, signal) {
@@ -1591,8 +1707,7 @@ function auxiliaryInput(messages) {
     const text = (message?.content ?? [])
       .filter((block) => block.type === "text")
       .map((block) => block.text)
-      .join("\n")
-      .trim();
+      .join("\n");
     return text ? `${message.role ?? "user"}: ${text}` : "";
   }).filter(Boolean).join("\n\n");
 }

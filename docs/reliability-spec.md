@@ -71,6 +71,42 @@ resume/fork continuity, and a real App Server registration check. Filtering a
 reserved tool is not an acceptable implementation because it silently removes the
 DSH capability.
 
+## Host native-tool grants
+
+Business Turns preserve DSH's trusted system prompt: `options.system` precedes
+system-role messages in the Codex Thread's top-level `developerInstructions`.
+The current prompt participates in the Thread setup signature; a changed prompt
+unloads and resumes the same idle Thread before starting the next Turn. A
+collaboration-mode settings override alone is insufficient in Codex's default
+mode, even though its Turn metadata records the supplied string.
+User-role runtime snapshots, note content and other reference material are never
+promoted to this instruction slot. The native-tool boundary is appended in the
+same slot when a host restriction applies. These overrides are not persisted as
+user Session settings.
+
+`GenerateOptions.nativeToolAllowlist` communicates the host's effective native
+policy. Omission retains normal Codex behavior; an explicit list disables the
+native execution and integration features that Codex exposes, inherited MCP and
+plugins, and uses read-only permissions with approvals denied on every turn.
+The host-filtered DSH dynamic tools remain available. A best-effort pre-tool
+hook denies native calls while allowing DSH tools. This is a behavioral boundary
+for trusted local plugins, not an adversarial security boundary: Codex may expose
+`functions.exec` despite disabled execution features, and its hook failures can
+be fail-open. See https://github.com/openai/codex/issues/41979. The read-only
+sandbox independently prevents native filesystem writes.
+
+Changing policy unloads an idle native Thread before resuming the same ID and
+history. A running Turn is never interrupted; failed unload/resume aborts the
+request. Removing policy resumes without feature overrides so current user and
+project configuration is restored instead of force-enabling tools. The policy is
+not persisted as a user's Session setting.
+
+Trusted policy materialization also accepts a loaded Thread in `systemError`:
+Codex retains that status after a failed Turn has stopped. This allows the next
+request to refresh its instructions and continue the same history. A cached
+in-progress Turn, authoritative `active` status, unloaded Thread or unknown status
+still rejects the update. No failed model request is automatically replayed.
+
 ## Plugin Hook trust propagation
 
 Codex evaluates installed Plugin Hooks when each Thread is started, forked, or
