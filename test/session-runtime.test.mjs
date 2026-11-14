@@ -753,6 +753,60 @@ test("an unexpected App Server exit settles running turns and clears pending int
   await runtime.close();
 });
 
+test("host policy can refresh after a failed Codex turn and continue the same thread", async (t) => {
+  const client = new FakeCodexClient();
+  const request = client.request.bind(client);
+  client.request = async (method, params) => {
+    if (method !== "thread/inject_items") return request(method, params);
+    client.requests.push({ method, params: structuredClone(params) });
+    return {};
+  };
+  const runtime = new CodexSessionRuntime({ client, cwd: "/workspace/relay" });
+  t.after(() => runtime.close());
+  await runtime.initialize();
+  const session = await runtime.createSession();
+  const failed = { id: "failed-turn", status: "failed", error: { message: "HTTP 403" }, items: [] };
+  client.threads.get(session.id).turns.push(failed);
+  client.threads.get(session.id).status = { type: "systemError" };
+  client.notify("turn/completed", { threadId: session.id, turn: failed });
+  client.notify("thread/status/changed", { threadId: session.id, status: { type: "systemError" } });
+
+  await runtime.applyTrustedPolicy(session.id, "Current host instructions");
+  const injected = client.requests.find(entry => entry.method === "thread/inject_items");
+  assert.equal(injected.params.threadId, session.id);
+  assert.deepEqual(injected.params.items, [{ type: "message", role: "developer", content: [{ type: "input_text", text: "Current host instructions" }] }]);
+  client.startTurn = () => ({ turn: { id: "recovery-turn", status: "inProgress", error: null, items: [] } });
+  await runtime.sendMessage(session.id, { text: "Continue" });
+  client.notify("turn/completed", { threadId: session.id, turn: { id: "recovery-turn", status: "completed", error: null, items: [] } });
+  assert.deepEqual(runtime.getSession(session.id).turns.map(turn => turn.status), ["failed", "completed"]);
+  assert.equal(client.requests.filter(entry => entry.method === "thread/start").length, 1);
+});
+
+test("host policy still rejects active, unloaded and unknown remote thread states", async (t) => {
+  const client = new FakeCodexClient();
+  const runtime = new CodexSessionRuntime({ client, cwd: "/workspace/relay" });
+  t.after(() => runtime.close());
+  await runtime.initialize();
+  const session = await runtime.createSession();
+  for (const status of [{ type: "active", activeFlags: [] }, { type: "notLoaded" }, undefined]) {
+    client.threads.get(session.id).status = status;
+    await assert.rejects(runtime.applyTrustedPolicy(session.id, "New policy"), /Cannot update host policy/);
+  }
+  assert.equal(client.requests.some(entry => entry.method === "thread/inject_items"), false);
+});
+
+test("host policy still rejects an in-progress local turn even when the remote reports idle", async (t) => {
+  const client = new FakeCodexClient();
+  const runtime = new CodexSessionRuntime({ client, cwd: "/workspace/relay" });
+  t.after(() => runtime.close());
+  await runtime.initialize();
+  const session = await runtime.createSession();
+  client.threads.get(session.id).status = { type: "idle" };
+  client.notify("turn/started", { threadId: session.id, turn: { id: "running", status: "inProgress", items: [] } });
+  await assert.rejects(runtime.applyTrustedPolicy(session.id, "New policy"), /during a running Codex turn/);
+  assert.equal(client.requests.some(entry => entry.method === "thread/inject_items"), false);
+});
+
 class FakeCodexClient extends EventEmitter {
   constructor({ bypassHookTrust = false } = {}) {
     super();

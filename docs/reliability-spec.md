@@ -101,6 +101,12 @@ request. Removing policy resumes without feature overrides so current user and
 project configuration is restored instead of force-enabling tools. The policy is
 not persisted as a user's Session setting.
 
+Trusted policy materialization also accepts a loaded Thread in `systemError`:
+Codex retains that status after a failed Turn has stopped. This allows the next
+request to refresh its instructions and continue the same history. A cached
+in-progress Turn, authoritative `active` status, unloaded Thread or unknown status
+still rejects the update. No failed model request is automatically replayed.
+
 ## Plugin Hook trust propagation
 
 Codex evaluates installed Plugin Hooks when each Thread is started, forked, or

@@ -316,7 +316,8 @@ export class CodexSessionRuntime extends EventEmitter {
     const session = this.requireSession(threadId);
     if (session.turns.some(turn => turn.status === "inProgress")) throw new Error("Cannot update host policy during a running Codex turn");
     const current = await this.client.request("thread/read", { threadId, includeTurns: false });
-    if (current.thread.status?.type !== "idle") throw new Error("Cannot update host policy unless the Codex thread is idle");
+    // Codex retains systemError after a failed turn even though no turn is running.
+    if (!["idle", "systemError"].includes(current.thread.status?.type)) throw new Error("Cannot update host policy unless the Codex thread is idle or has a completed error");
     await this.client.request("thread/inject_items", { threadId, items: [{
       type: "message", role: "developer", content: [{ type: "input_text", text }],
     }] });
