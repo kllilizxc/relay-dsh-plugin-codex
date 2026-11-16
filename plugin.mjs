@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import { definePlugin } from "./internal/plugin-sdk.mjs";
 import { CodexAppServerClient, RELAY_CODEX_APP_SERVER_ARGS } from "./app-server-client.mjs";
 import { CodexSessionRuntime } from "./session-runtime.mjs";
+import { forkSource } from "./codex-fork-source.mjs";
 
 export const CODEX_EXECUTION_CAPABILITY = "relay.execution.codex.v1";
 export const CODEX_TERMINAL_CAPABILITY = "relay.terminal.codex.v1";
@@ -201,6 +202,46 @@ export class CodexRuntimeController extends EventEmitter {
     }
   }
 
+  async withSourceRuntime(operation) {
+    const storage = this.config.storage;
+    const client = createAppServerClient({
+      ...this.config, command: this.desiredCommand,
+      env: { ...process.env, CODEX_HOME: storage.sourceHome },
+      storage: undefined,
+    });
+    const runtime = new CodexSessionRuntime({ client, cwd: this.cwd });
+    try {
+      await runtime.initialize();
+      return await operation(runtime);
+    } finally { await runtime.close(); }
+  }
+
+  async isolateSession(threadId, { bindingMode, ...settings }) {
+    if (!this.config.storage) return null;
+    try { await this.invoke("readThread", [threadId, { includeTurns: false }]); return null; }
+    catch (error) { if (!missingThread(error)) throw error; }
+    // readThread reads stored history; it never resumes or acquires its writer.
+    return this.withSourceRuntime(async runtime => {
+      const source = await runtime.readThread(threadId);
+      if (source.ephemeral || bindingMode !== "imported" && source.threadSource !== "relay.codex") {
+        throw new Error("The stored Codex binding is not an owned Relay thread");
+      }
+      if (source.turns.some(turn => turn.status === "inProgress")) {
+        const error = new Error("The source Codex thread still has an unfinished turn; finish or cancel it before continuing in Relay");
+        error.code = "CODEX_SOURCE_TURN_ACTIVE";
+        throw error;
+      }
+      const snapshot = await forkSource(source, {
+        ...this.config.storage,
+        readThread: id => runtime.readThread(id, { includeTurns: false }),
+      });
+      const fork = await this.invoke("forkSession", [threadId, {
+        ...settings, path: snapshot.path, lastTurnId: source.turns.at(-1)?.id,
+      }], { retain: true });
+      return { threadId: fork.id, sourceThreadId: threadId };
+    });
+  }
+
   logReloadFailure(error) {
     this.current?.runtime.addDiagnostic?.(
       `Codex runtime reload failed: ${error?.message ?? error}`,
@@ -295,8 +336,26 @@ export class CodexRuntimeController extends EventEmitter {
     if (session) Object.assign(session, structuredClone(patch));
     return Boolean(session);
   }
-  listWorkspaceThreads(...args) { return this.invoke("listWorkspaceThreads", args); }
-  readThread(...args) { return this.invoke("readThread", args); }
+  async listWorkspaceThreads(...args) {
+    const local = await this.invoke("listWorkspaceThreads", args);
+    if (!this.config.storage) return local;
+    const visible = [];
+    for (const thread of local) {
+      // A file-discovered immutable base may not yet have its source label in
+      // Codex's derived index. Metadata-only read supplies the canonical label.
+      const source = thread.threadSource ?? (await this.invoke("readThread", [thread.id, { includeTurns: false }])).threadSource;
+      if (source !== "relay.codex.snapshot") visible.push(thread);
+    }
+    const external = await this.withSourceRuntime(runtime => runtime.listWorkspaceThreads(...args));
+    return [...new Map([...external, ...visible].map(thread => [thread.id, thread])).values()];
+  }
+  async readThread(...args) {
+    try { return await this.invoke("readThread", args); }
+    catch (error) {
+      if (!this.config.storage || !missingThread(error)) throw error;
+      return this.withSourceRuntime(runtime => runtime.readThread(...args));
+    }
+  }
   createSession(...args) { return this.invoke("createSession", args, { retain: true }); }
   forkSession(...args) { return this.invoke("forkSession", args, { retain: true }); }
   resumeSession(...args) { return this.invoke("resumeSession", args, { retain: true }); }
@@ -319,12 +378,19 @@ function createAppServerClient(config) {
   try {
     return new CodexAppServerClient({
       command: config.command,
-      args: config.args ?? RELAY_CODEX_APP_SERVER_ARGS,
+      args: config.storage
+        ? [...(config.args ?? RELAY_CODEX_APP_SERVER_ARGS), "-c", `sqlite_home=${JSON.stringify(config.storage.runtimeHome)}`]
+        : config.args ?? RELAY_CODEX_APP_SERVER_ARGS,
       requestTimeoutMs: positiveInteger(config.requestTimeoutMs, 60_000),
+      env: config.storage?.env ?? config.env,
     });
   } catch (error) {
     return new FailedCodexClient(error);
   }
+}
+
+function missingThread(error) {
+  return /(?:no rollout found for thread id|thread (?:[^\n]* )?not found|thread not loaded:|thread does not exist)/i.test(error?.message ?? "");
 }
 
 class FailedCodexClient extends EventEmitter {
@@ -362,6 +428,7 @@ function executionCapability(runtime) {
     },
     createSession: runtime.createSession.bind(runtime),
     forkSession: runtime.forkSession.bind(runtime),
+    isolateSession: runtime.isolateSession.bind(runtime),
     resumeSession: runtime.resumeSession.bind(runtime),
     applyTrustedPolicy: runtime.applyTrustedPolicy.bind(runtime),
     sendMessage: runtime.sendMessage.bind(runtime),

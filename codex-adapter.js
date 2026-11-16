@@ -33,12 +33,16 @@ export class CodexDshAdapter extends LlmAdapter {
     dynamicTools = CODEX_APP_DYNAMIC_TOOLS,
     executionGuidance = true,
     executionMode = "enhanced",
+    isolatedStorage = false,
   }) {
     super();
     this.runtime = runtime;
     this.ready = ready;
     this.logger = logger;
     this.linkStore = linkStore;
+    this.isolatedStorage = isolatedStorage;
+    this.sourceThreads = new Map();
+    this.pendingIsolations = new Map();
     this.attachments = attachments;
     if (!["enhanced", "native"].includes(executionMode)) {
       throw new Error(`Unknown Codex execution mode: ${executionMode}`);
@@ -67,6 +71,7 @@ export class CodexDshAdapter extends LlmAdapter {
     this.detachedEphemeralSessions = new Set();
     for (const [sessionId, record] of linkStore?.entries() ?? []) {
       if (record.threadId) this.links.set(sessionId, record.threadId);
+      if (record.sourceThreadId) this.sourceThreads.set(sessionId, record.sourceThreadId);
       if (typeof record.trustedPolicy?.threadId === "string" && record.trustedPolicy.threadId === record.threadId && /^[a-f0-9]{64}$/.test(record.trustedPolicy.hash ?? "")) {
         this.trustedPolicies.set(sessionId, structuredClone(record.trustedPolicy));
       }
@@ -309,9 +314,10 @@ export class CodexDshAdapter extends LlmAdapter {
     }
     await this.ready;
     const settings = this.threadSettings(sessionId, dynamicTools, nativeToolAllowlist, systemInstructions);
+    const sourceThreadId = await this.isolateThread(sourceSessionId, this.threadSettings(sourceSessionId));
     let forked;
     try {
-      forked = await this.runtime.forkSession(provenance.threadId, {
+      forked = await this.runtime.forkSession(sourceThreadId, {
         ...settings,
         lastTurnId: provenance.turnId,
       });
@@ -361,7 +367,7 @@ export class CodexDshAdapter extends LlmAdapter {
     await this.ready;
     const settings = this.threadSettings(sessionId, dynamicTools, nativeToolAllowlist, systemInstructions);
     const signature = JSON.stringify({ dynamicTools, nativeToolAllowlist, developerInstructions: settings.developerInstructions });
-    const linked = this.links.get(sessionId);
+    let linked = this.links.get(sessionId);
     if (settings.ephemeral && this.detachedEphemeralSessions.has(sessionId)) {
       throw bindingPolicyError(sessionId, linked, "CODEX_EPHEMERAL_CONTEXT_LOST",
         "The owning DSH agent was detached and its temporary Codex context cannot be reused.");
@@ -377,6 +383,7 @@ export class CodexDshAdapter extends LlmAdapter {
       }
       return linked;
     }
+    if (linked) linked = await this.isolateThread(sessionId, settings);
     if (linked && hasRuntimeSession(this.runtime, linked)) {
       if (this.appliedDynamicToolSignatures.get(sessionId) !== signature) {
         await this.runtime.resumeSession(linked, settings);
@@ -419,18 +426,54 @@ export class CodexDshAdapter extends LlmAdapter {
     return created.id;
   }
 
+  async isolateThread(sessionId, settings) {
+    const pending = this.pendingIsolations.get(sessionId);
+    if (pending) return pending;
+    const operation = this.runIsolateThread(sessionId, settings)
+      .finally(() => this.pendingIsolations.delete(sessionId));
+    this.pendingIsolations.set(sessionId, operation);
+    return operation;
+  }
+
+  async runIsolateThread(sessionId, settings) {
+    const linked = this.links.get(sessionId);
+    if (!this.isolatedStorage || !linked || this.sourceThreads.has(sessionId) || hasRuntimeSession(this.runtime, linked)) return linked;
+    const adopted = await this.runtime.isolateSession(linked, {
+      ...settings, bindingMode: this.bindingModes.get(sessionId) ?? "native",
+    });
+    if (!adopted) return linked;
+    if (!adopted.threadId || adopted.threadId === linked || this.dshSessionForThread(adopted.threadId)) {
+      throw new Error("Codex did not return a distinct isolated thread");
+    }
+    const sourceThreadId = this.sourceThreads.get(sessionId) ?? linked;
+    // Commit the new binding before any continuation, with the original session
+    // identity and source reference intact. A failed save leaves the old binding.
+    this.linkStore?.set(sessionId, { ...this.linkRecord(sessionId, adopted.threadId), sourceThreadId });
+    this.links.set(sessionId, adopted.threadId);
+    this.sourceThreads.set(sessionId, sourceThreadId);
+    this.trustedPolicies.delete(sessionId);
+    this.appliedDynamicToolSignatures.delete(sessionId);
+    this.bumpBindingEpoch(sessionId);
+    return adopted.threadId;
+  }
+
   persistLink(sessionId) {
-    this.linkStore?.set(sessionId, {
-      threadId: this.links.get(sessionId) ?? null,
+    this.linkStore?.set(sessionId, this.linkRecord(sessionId));
+  }
+
+  linkRecord(sessionId, threadId = this.links.get(sessionId) ?? null) {
+    return {
+      threadId,
+      ...(this.sourceThreads.has(sessionId) ? { sourceThreadId: this.sourceThreads.get(sessionId) } : {}),
       config: this.configuration(sessionId),
       bindingMode: this.bindingModes.get(sessionId) ?? "native",
       ...(this.importStates.has(sessionId) ? { importState: this.importStates.get(sessionId) } : {}),
       ...(this.dshOwnedTurnIds.has(sessionId)
         ? { dshTurnIds: [...this.dshOwnedTurnIds.get(sessionId)].sort() }
         : {}),
-      ...(this.trustedPolicies.get(sessionId)?.threadId === this.links.get(sessionId)
+      ...(this.trustedPolicies.get(sessionId)?.threadId === threadId
         ? { trustedPolicy: this.trustedPolicies.get(sessionId) } : {}),
-    });
+    };
   }
 
   bindImportedThread(sessionId, threadId, config = {}) {
@@ -481,6 +524,7 @@ export class CodexDshAdapter extends LlmAdapter {
     const ownedTurnIds = this.dshOwnedTurnIds.get(oldKey);
     const replacementRecord = {
       threadId,
+      ...(this.sourceThreads.has(oldKey) ? { sourceThreadId: this.sourceThreads.get(oldKey) } : {}),
       config,
       bindingMode: "imported",
       importState: "committed",
@@ -490,6 +534,8 @@ export class CodexDshAdapter extends LlmAdapter {
     this.linkStore?.replace(oldKey, newKey, replacementRecord);
 
     this.links.delete(oldKey);
+    const sourceThreadId = this.sourceThreads.get(oldKey);
+    this.sourceThreads.delete(oldKey);
     this.settings.delete(oldKey);
     this.bindingModes.delete(oldKey);
     this.importStates.delete(oldKey);
@@ -499,6 +545,7 @@ export class CodexDshAdapter extends LlmAdapter {
     this.trustedPolicies.delete(oldKey);
 
     this.links.set(newKey, threadId);
+    if (sourceThreadId) this.sourceThreads.set(newKey, sourceThreadId);
     this.rebindStates.delete(newKey);
     this.bumpBindingEpoch(oldKey);
     this.bumpBindingEpoch(newKey);
@@ -532,6 +579,7 @@ export class CodexDshAdapter extends LlmAdapter {
     return {
       sessionId: key,
       threadId,
+      ...(this.sourceThreads.has(key) ? { sourceThreadId: this.sourceThreads.get(key) } : {}),
       config: structuredClone(this.configuration(key)),
       bindingMode: this.bindingModes.get(key) ?? "native",
       importState: this.importStates.get(key) ?? null,
@@ -568,6 +616,9 @@ export class CodexDshAdapter extends LlmAdapter {
 
   dshSessionForThread(threadId) {
     for (const [sessionId, candidate] of this.links) {
+      if (candidate === threadId) return sessionId;
+    }
+    for (const [sessionId, candidate] of this.sourceThreads) {
       if (candidate === threadId) return sessionId;
     }
     return null;

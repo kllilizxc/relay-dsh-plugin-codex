@@ -1,6 +1,4 @@
 import { registerNativeSkillsRoute } from "./native-skills-route.js";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
 import { definePlugin } from "./internal/plugin-sdk.mjs";
 import { CodexDshAdapter, CODEX_PROVIDER } from "./codex-adapter.js";
 import { CodexWorkspaceImporter } from "./codex-import.mjs";
@@ -11,6 +9,7 @@ import { CodexLinkStore } from "./codex-link-store.js";
 import { CODEX_APP_DYNAMIC_TOOLS, handleCodexServerRequest } from "./codex-tools.js";
 import { DshCodexImportTarget } from "./dsh-import-target.js";
 import { registerCodexStatusRoute } from "./codex-status-route.js";
+import { resolveCodexLinkPath } from "./codex-home.mjs";
 
 export function createDshCodexPlugin(ctx, config = {}) {
   return definePlugin({
@@ -25,7 +24,7 @@ export function createDshCodexPlugin(ctx, config = {}) {
       const runtime = capabilities.require("relay.execution.codex.v1");
       const terminal = capabilities.optional("relay.terminal.codex.v1");
       const resolveAgent = createAgentLookup(ctx);
-      const linkStore = new CodexLinkStore(resolveLinkPath(config.codexLinkPath));
+      const linkStore = new CodexLinkStore(resolveCodexLinkPath(config.codexLinkPath));
       const adapter = new CodexDshAdapter({
         runtime, ready: runtime.whenReady(),
         linkStore,
@@ -33,6 +32,7 @@ export function createDshCodexPlugin(ctx, config = {}) {
         dynamicTools: CODEX_APP_DYNAMIC_TOOLS,
         executionGuidance: config.codexExecutionGuidance !== false,
         executionMode: config.codexExecutionMode ?? "enhanced",
+        isolatedStorage: config.isolatedStorage === true,
       });
       const target = new DshCodexImportTarget({ ctx, runtime, adapter, logger: ctx.logger });
       const importer = new CodexWorkspaceImporter({
@@ -102,9 +102,4 @@ function createAgentLookup(ctx) {
     if (!agent) throw new Error(`session ${sessionId} was not found`);
     return agent;
   };
-}
-
-function resolveLinkPath(value) {
-  const configured = value ?? process.env.RELAY_CODEX_LINK_PATH;
-  return configured ? resolve(configured) : join(homedir(), ".relay", "codex-dsh-links.json");
 }

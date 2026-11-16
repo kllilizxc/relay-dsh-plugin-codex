@@ -196,6 +196,41 @@ with the original Codex title and source activity ordering.
 
 ## Thread binding and forks
 
+The host plugin runs Codex with a private `CODEX_HOME` and SQLite home, next to
+its configured binding file (`<binding-file-basename>-home`). `codexHome` can
+select another private directory; `codexSourceHome` selects the existing user
+home (otherwise the inherited `CODEX_HOME` or `~/.codex`). User configuration,
+file credentials, skills, plugins, rules and agent definitions are linked when
+available. Existing private configuration/login files take precedence. Sessions,
+indexes and writer locks are never linked. A shared `sqlite_home` in user config
+cannot override the private store. The desktop App does not discover these new
+threads through its own store.
+
+An existing persisted binding is continued on first use by a native fork into
+the private home, retaining the DSH Session and its journal. The binding records
+`sourceThreadId` for provenance, deduplication and inherited fork references.
+It is committed before a continuation is sent; save failure preserves the old
+binding. Concurrent admissions share that transition. Reopening resumes the
+private thread rather than forking again. The source's current writer can stay
+running. An unfinished source Turn is rejected instead of replayed.
+
+Legacy rollouts are forked directly at the last finished Turn. Paginated rollouts
+receive an immutable private base containing their complete replay, following each frozen
+`history_base` byte/ordinal boundary. Opaque response items, tool results and
+compaction checkpoints are preserved; later parent work is excluded. The base
+gets a distinct identity and canonical ordinals, while retaining the paginated
+history contract. The native fork references this private base, preserving full
+history rendering and recovery across restart. Bases are hidden from import
+inventory. Unknown, incomplete, cyclic or inconsistent source histories
+fail without changing the binding. Unpublished staging files are removed. This does
+not summarize history, read UI projections as context, modify source rollouts,
+invoke a model, replay tools or start a goal continuation.
+
+External import inventory and history use a temporary read-only source client.
+It performs no `thread/resume` or `turn/start`; imported continuations also fork
+into the private home. Import projection and existing DSH history remain under
+their existing lifecycle.
+
 One DSH Session binds at most one Codex Thread, and one Codex Thread binds at
 most one DSH Session. A persisted binding is never deleted merely
 because `thread/resume` fails. Active-writer and transient failures retain the

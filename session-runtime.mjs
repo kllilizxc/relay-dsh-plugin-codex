@@ -139,7 +139,7 @@ export class CodexSessionRuntime extends EventEmitter {
         sourceKinds: [...sourceKinds],
       });
       for (const thread of result.data ?? []) {
-        if (!validInventoryThread(thread) || thread.ephemeral || seenThreadIds.has(thread.id)) continue;
+        if (!validInventoryThread(thread) || thread.ephemeral || thread.threadSource === "relay.codex.snapshot" || seenThreadIds.has(thread.id)) continue;
         let canonicalCwd = canonicalCwds.get(thread.cwd);
         if (canonicalCwd === undefined) {
           canonicalCwd = await canonicalPath(thread.cwd);
@@ -247,6 +247,7 @@ export class CodexSessionRuntime extends EventEmitter {
 
   async forkSession(threadId, {
     lastTurnId,
+    path,
     model,
     effort,
     sandbox = "workspace-write",
@@ -259,7 +260,7 @@ export class CodexSessionRuntime extends EventEmitter {
     nativeToolAllowlist,
   } = {}) {
     if (!threadId?.trim()) throw new Error("threadId is required");
-    if (!lastTurnId?.trim()) throw new Error("lastTurnId is required for a safe Codex fork");
+    if (!lastTurnId?.trim() && !path) throw new Error("lastTurnId is required for a safe Codex fork");
     const restricted = nativeToolsRestricted(nativeToolAllowlist);
     const selectedSandbox = restricted ? "read-only" : normalizeSandbox(sandbox);
     if (restricted) approvalPolicy = "never";
@@ -273,6 +274,8 @@ export class CodexSessionRuntime extends EventEmitter {
     const result = await this.client.request("thread/fork", compactObject({
       threadId,
       lastTurnId,
+      path,
+      deferGoalContinuation: path ? true : undefined,
       cwd,
       model: selectedModel,
       modelProvider: null,

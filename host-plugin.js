@@ -5,6 +5,7 @@ import { PluginHost } from "./internal/plugin-sdk.mjs";
 import { CodexRuntimeController, createCodexExecutionPlugin } from "./plugin.mjs";
 import { createDshCodexPlugin } from "./dsh-plugin.js";
 import { installCodexPresets } from "./preset.js";
+import { defaultCodexHome, prepareCodexHome, resolveCodexLinkPath } from "./codex-home.mjs";
 export const name = "relay-dsh-plugin-codex";
 export const inject = [
   "agents", "approval", "attachments", "llm", "sessions", "sessionPersistence", "tools", "typert",
@@ -18,8 +19,14 @@ export const CODEX_SETTINGS_SCHEMA = z.object({
 export const Config = CODEX_SETTINGS_SCHEMA;
 
 export async function apply(ctx, config = {}) {
+  const codexLinkPath = resolveCodexLinkPath(config.codexLinkPath);
+  const storage = prepareCodexHome(config.codexHome ?? defaultCodexHome(codexLinkPath), config.codexSourceHome);
   const host = new PluginHost();
-  const controller = new CodexRuntimeController({ ...config, ...(config.codex ?? {}) });
+  const controller = new CodexRuntimeController({
+    ...config, ...(config.codex ?? {}), storage,
+    args: config.codexArgs ?? config.codex?.args,
+    requestTimeoutMs: config.codexRequestTimeoutMs ?? config.codex?.requestTimeoutMs,
+  });
   const release = ctx.effect(() => () => host.dispose(), "relay.codex()");
   try {
     const currentCommand = () => nonBlank(isVolatile(config.codexCommand) ? config.codexCommand.get() : config.codexCommand) ?? "";
@@ -34,7 +41,7 @@ export async function apply(ctx, config = {}) {
         requestTimeoutMs: config.codexRequestTimeoutMs, cwd: config.cwd,
         onReload: () => ctx.emit?.("llm/adapters-updated"),
       }),
-      createDshCodexPlugin(ctx, config),
+      createDshCodexPlugin(ctx, { ...config, codexLinkPath, isolatedStorage: true }),
     ]);
   } catch (error) {
     await release();

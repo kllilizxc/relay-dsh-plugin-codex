@@ -105,6 +105,7 @@ export class CodexAppServerClient extends EventEmitter {
     clientInfo = NATIVE_CODEX_CLIENT_INFO,
     capabilities = NATIVE_CODEX_CAPABILITIES,
     launchOptions = {},
+    env,
   } = {}) {
     super();
     this.launch = resolveCodexLaunch({ command, ...launchOptions });
@@ -117,6 +118,7 @@ export class CodexAppServerClient extends EventEmitter {
     this.requestTimeoutMs = requestTimeoutMs;
     this.clientInfo = structuredClone(clientInfo);
     this.capabilities = structuredClone(capabilities);
+    this.env = env;
     this.process = null;
     this.initialModels = null;
     this.nextRequestId = 1;
@@ -161,6 +163,7 @@ export class CodexAppServerClient extends EventEmitter {
     const child = spawn(this.command, this.args, {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      env: this.env,
       shell: process.platform === "win32" && /\.(?:bat|cmd)$/i.test(this.command),
     });
     this.process = child;
