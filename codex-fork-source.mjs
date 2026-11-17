@@ -12,14 +12,26 @@ import { contains } from "./codex-home.mjs";
 export async function forkSource(thread, { sourceHome, runtimeHome, readThread }) {
   sourceHome = await realpath(sourceHome);
   const seen = new Set();
-  async function segment(current, end) {
-    if (seen.has(current.id)) throw new Error("Codex rollout lineage contains a cycle");
-    seen.add(current.id);
-    const path = await realpath(current.path);
+  async function readRollout(filename) {
+    const path = await realpath(filename);
     if (!["sessions", "archived_sessions"].some(name => contains(join(sourceHome, name), path))) {
       throw new Error("The source rollout is outside its Codex home");
     }
-    let bytes = await readFile(path);
+    return { path, bytes: await readFile(path) };
+  }
+  async function segment(current, end) {
+    if (seen.has(current.id)) throw new Error("Codex rollout lineage contains a cycle");
+    seen.add(current.id);
+    let rollout;
+    try {
+      rollout = await readRollout(current.path);
+    } catch (error) {
+      // Codex keeps the canonical .jsonl path after compressing a rollout.
+      // Include readFile in the attempt: compression can race path resolution.
+      if (error.code !== "ENOENT" || !current.path.endsWith(".jsonl")) throw error;
+      rollout = await readRollout(current.path + ".zst");
+    }
+    let { path, bytes } = rollout;
     if (path.endsWith(".zst")) bytes = zlib.zstdDecompressSync(bytes);
     if (end !== undefined) {
       if (!Number.isSafeInteger(end.end_byte_offset) || end.end_byte_offset <= 0 || end.end_byte_offset > bytes.length) {

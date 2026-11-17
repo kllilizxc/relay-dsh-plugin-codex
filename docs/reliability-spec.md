@@ -218,6 +218,11 @@ Legacy rollouts are forked directly at the last finished Turn. Paginated rollout
 receive an immutable private base containing their complete replay, following each frozen
 `history_base` byte/ordinal boundary. Opaque response items, tool results and
 compaction checkpoints are preserved; later parent work is excluded. The base
+resolves canonical `.jsonl` paths to their `.jsonl.zst` files when Codex has
+compressed them, including every inherited segment and a compression race during
+the read. Compressed paths undergo the same home and identity checks; frozen
+byte offsets apply to decompressed bytes. Corrupt files and other read failures
+remain errors rather than creating an empty conversation. The base
 gets a distinct identity and canonical ordinals, while retaining the paginated
 history contract. The native fork references this private base, preserving full
 history rendering and recovery across restart. Bases are hidden from import
