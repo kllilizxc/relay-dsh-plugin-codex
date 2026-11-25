@@ -3636,3 +3636,88 @@ test('forwards turn usage for native and standalone inference without prior thre
     assert.equal(chunks.at(-1).type,'finish');
   }
 });
+
+test('compaction checkpoint rotates Codex to a fresh thread once, seeds summary + retained tail, and survives restart', async () => {
+  const released = [];
+  class CompactionRuntime extends FakeRuntime {
+    async releaseSession(threadId) {
+      released.push(threadId);
+      this.sessions.delete(threadId);
+    }
+  }
+  const tmpDir = await mkdtemp(join(tmpdir(), 'codex-compact-link-'));
+  const linkPath = join(tmpDir, 'links.json');
+  const { CodexLinkStore } = await import('../codex-link-store.js');
+  try {
+    const runtime = new CompactionRuntime();
+    const linkStore = new CodexLinkStore(linkPath);
+    const adapter = new CodexDshAdapter({ runtime, ready: Promise.resolve(), linkStore });
+    const agent = fakeAgent('session-compact-1');
+    adapter.attachAgent(agent);
+
+    const resolvedModel = await adapter.resolveModel('relay-codex', 'codex-test');
+    assert.equal(resolvedModel.context?.contextWindow, 272_000);
+
+    // Turn 1 before compaction -> thread-1
+    await collect(adapter.stream({
+      provider: 'relay-codex',
+      model: 'codex-test',
+      sessionId: agent.id,
+      tools: [],
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Initial giant task' }] }],
+    }));
+    const firstThread = adapter.threadFor(agent.id);
+    assert.ok(firstThread);
+    assert.equal(runtime.sent.length, 1);
+    assert.equal(runtime.sent[0].message.text, 'Initial giant task');
+
+    // DSH compacts older span into compact-checkpoint c-1, retaining 1 recent assistant/user exchange
+    const postCompactMessages = [
+      {
+        role: 'user',
+        source: { kind: 'compact-checkpoint', compactionId: 'c-1' },
+        content: [{ type: 'text', text: '<compacted-summary>\n## Current Work\n- Finished step A\n</compacted-summary>' }],
+      },
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Kept recent question' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Kept recent answer' }] },
+      { role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'ignored snapshot' }] },
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Continue with step B' }] },
+    ];
+    await collect(adapter.stream({
+      provider: 'relay-codex',
+      model: 'codex-test',
+      sessionId: agent.id,
+      tools: [],
+      messages: postCompactMessages,
+    }));
+    const secondThread = adapter.threadFor(agent.id);
+    assert.notEqual(secondThread, firstThread);
+    assert.deepEqual(released, [firstThread]);
+    assert.equal(runtime.sent[1].threadId, secondThread);
+    assert.match(runtime.sent[1].message.text, /<compacted-session-history>/);
+    assert.match(runtime.sent[1].message.text, /Finished step A/);
+    assert.match(runtime.sent[1].message.text, /Kept recent answer/);
+    assert.doesNotMatch(runtime.sent[1].message.text, /ignored snapshot/);
+    assert.match(runtime.sent[1].message.text, /Continue with step B$/);
+
+    // Next turn on same checkpoint c-1 reuses secondThread without re-seeding, even after adapter restart
+    const restarted = new CodexDshAdapter({ runtime, ready: Promise.resolve(), linkStore: new CodexLinkStore(linkPath) });
+    restarted.attachAgent(agent);
+    await collect(restarted.stream({
+      provider: 'relay-codex',
+      model: 'codex-test',
+      sessionId: agent.id,
+      tools: [],
+      messages: [
+        ...postCompactMessages,
+        { role: 'assistant', content: [{ type: 'text', text: 'Step B done' }] },
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Now step C' }] },
+      ],
+    }));
+    assert.equal(restarted.threadFor(agent.id), secondThread);
+    assert.equal(runtime.sent[2].threadId, secondThread);
+    assert.equal(runtime.sent[2].message.text, 'Now step C');
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
